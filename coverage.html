@@ -1,0 +1,1455 @@
+
+<!DOCTYPE html>
+<html>
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+		<title>arangolint: Go Coverage Report</title>
+		<style>
+			body {
+				background: black;
+				color: rgb(80, 80, 80);
+			}
+			body, pre, #legend span {
+				font-family: Menlo, monospace;
+				font-weight: bold;
+			}
+			#topbar {
+				background: black;
+				position: fixed;
+				top: 0; left: 0; right: 0;
+				height: 42px;
+				border-bottom: 1px solid rgb(80, 80, 80);
+			}
+			#content {
+				margin-top: 50px;
+			}
+			#nav, #legend {
+				float: left;
+				margin-left: 10px;
+			}
+			#legend {
+				margin-top: 12px;
+			}
+			#nav {
+				margin-top: 10px;
+			}
+			#legend span {
+				margin: 0 5px;
+			}
+			.cov0 { color: rgb(192, 0, 0) }
+.cov1 { color: rgb(128, 128, 128) }
+.cov2 { color: rgb(116, 140, 131) }
+.cov3 { color: rgb(104, 152, 134) }
+.cov4 { color: rgb(92, 164, 137) }
+.cov5 { color: rgb(80, 176, 140) }
+.cov6 { color: rgb(68, 188, 143) }
+.cov7 { color: rgb(56, 200, 146) }
+.cov8 { color: rgb(44, 212, 149) }
+.cov9 { color: rgb(32, 224, 152) }
+.cov10 { color: rgb(20, 236, 155) }
+
+		</style>
+	</head>
+	<body>
+		<div id="topbar">
+			<div id="nav">
+				<select id="files">
+				
+				<option value="file0">go.augendre.info/arangolint/cmd/arangolint/main.go (0.0%)</option>
+				
+				<option value="file1">go.augendre.info/arangolint/pkg/analyzer/analyzer.go (84.9%)</option>
+				
+				</select>
+			</div>
+			<div id="legend">
+				<span>not tracked</span>
+			
+				<span class="cov0">not covered</span>
+				<span class="cov8">covered</span>
+			
+			</div>
+		</div>
+		<div id="content">
+		
+		<pre class="file" id="file0" style="display: none">// Package main runs the analyzer. It's the CLI entrypoint.
+package main
+
+import (
+        "golang.org/x/tools/go/analysis/singlechecker"
+
+        "go.augendre.info/arangolint/pkg/analyzer"
+)
+
+func main() <span class="cov0" title="0">{
+        singlechecker.Main(analyzer.NewAnalyzer())
+}</span>
+</pre>
+		
+		<pre class="file" id="file1" style="display: none">// Package analyzer contains tools for analyzing arangodb usage.
+//
+// Scope and limits of the analysis:
+//   - Intra-procedural only: we do not follow calls across function boundaries.
+//   - Flow/block sensitive within the current function: we scan statements that
+//     occur before a call site in the nearest block and its ancestor blocks.
+//   - Conservative by design: when options come from an unknown factory/helper
+//     call, we assume AllowImplicit is set to prevent false positives.
+//
+// The analyzer focuses on github.com/arangodb/go-driver/v2.
+package analyzer
+
+import (
+        "errors"
+        "go/ast"
+        "go/token"
+        "go/types"
+        "strings"
+
+        "golang.org/x/tools/go/analysis"
+        "golang.org/x/tools/go/analysis/passes/inspect"
+        "golang.org/x/tools/go/ast/inspector"
+)
+
+const (
+        allowImplicitFieldName      = "AllowImplicit"
+        msgMissingAllowImplicit     = "missing AllowImplicit option"
+        msgQueryConcatenation       = "query string uses concatenation instead of bind variables"
+        methodBeginTransaction      = "BeginTransaction"
+        methodQuery                 = "Query"
+        methodQueryBatch            = "QueryBatch"
+        methodValidateQuery         = "ValidateQuery"
+        methodExplainQuery          = "ExplainQuery"
+        expectedBeginTxnArgs        = 3
+        arangoDatabaseTypeSuffix    = "github.com/arangodb/go-driver/v2/arangodb.Database"
+        arangoTransactionTypeSuffix = "github.com/arangodb/go-driver/v2/arangodb.Transaction"
+        arangoPackageSuffix         = "github.com/arangodb/go-driver/v2/arangodb"
+        fmtPackagePath              = "fmt"
+)
+
+var errInvalidAnalysis = errors.New("invalid analysis")
+
+// NewAnalyzer returns an arangolint analyzer.
+func NewAnalyzer() *analysis.Analyzer <span class="cov8" title="1">{
+        return &amp;analysis.Analyzer{
+                Name:     "arangolint",
+                Doc:      "opinionated best practices for arangodb client",
+                Run:      run,
+                Requires: []*analysis.Analyzer{inspect.Analyzer},
+        }
+}</span>
+
+func run(pass *analysis.Pass) (interface{}, error) <span class="cov8" title="1">{
+        inspctr, typeValid := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+        if !typeValid </span><span class="cov0" title="0">{
+                return nil, errInvalidAnalysis
+        }</span>
+
+        // Visit only call expressions and get the traversal stack from the inspector.
+        <span class="cov8" title="1">nodeFilter := []ast.Node{(*ast.CallExpr)(nil)}
+        inspctr.WithStack(nodeFilter, func(node ast.Node, push bool, stack []ast.Node) (proceed bool) </span><span class="cov8" title="1">{
+                if !push </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+
+                // node is guaranteed to be *ast.CallExpr due to the filter above.
+                <span class="cov8" title="1">call := node.(*ast.CallExpr) //nolint:forcetypeassert
+                handleBeginTransactionCall(call, pass, stack)
+                handleQueryCall(call, pass, stack)
+
+                return true</span>
+        })
+
+        <span class="cov8" title="1">return nil, nil</span> //nolint:nilnil
+}
+
+// handleBeginTransactionCall validates BeginTransaction(...) call sites.
+// Analysis is intra-procedural and flow/block-sensitive: it scans statements
+// that appear before the call within the nearest and ancestor blocks.
+// For third-argument values produced by unknown factory/helper calls, the
+// analyzer remains conservative (assumes AllowImplicit) to avoid
+// false positives that could annoy users.
+func handleBeginTransactionCall(call *ast.CallExpr, pass *analysis.Pass, stack []ast.Node) <span class="cov8" title="1">{
+        if !isBeginTransaction(call, pass) </span><span class="cov8" title="1">{
+                return
+        }</span>
+
+        <span class="cov8" title="1">diag := analysis.Diagnostic{
+                Pos:     call.Args[2].Pos(),
+                Message: msgMissingAllowImplicit,
+        }
+
+        // Normalize the 3rd argument by unwrapping parentheses
+        arg := unwrapParens(call.Args[2])
+
+        if shouldReportMissingAllowImplicit(arg, pass, stack, call.Pos()) </span><span class="cov8" title="1">{
+                pass.Report(diag)
+        }</span>
+}
+
+// handleQueryCall validates Query/QueryBatch/ValidateQuery/ExplainQuery call sites
+// to detect AQL injection vulnerabilities via string concatenation.
+func handleQueryCall(call *ast.CallExpr, pass *analysis.Pass, stack []ast.Node) <span class="cov8" title="1">{
+        methodName, queryArgIndex := identifyQueryMethod(call, pass)
+        if methodName == "" </span><span class="cov8" title="1">{
+                return
+        }</span>
+
+        // Ensure the call has enough arguments
+        <span class="cov8" title="1">if len(call.Args) &lt;= queryArgIndex </span><span class="cov0" title="0">{
+                return
+        }</span>
+
+        <span class="cov8" title="1">queryArg := unwrapParens(call.Args[queryArgIndex])
+
+        if shouldReportQueryConcatenation(queryArg, pass, stack, call.Pos()) </span><span class="cov8" title="1">{
+                diag := analysis.Diagnostic{
+                        Pos:     queryArg.Pos(),
+                        Message: msgQueryConcatenation,
+                }
+                pass.Report(diag)
+        }</span>
+}
+
+// identifyQueryMethod checks if the call is to a Database or Transaction query method
+// and returns the method name and the index of the query string argument.
+// Returns empty string if not a query method.
+func identifyQueryMethod(
+        call *ast.CallExpr,
+        pass *analysis.Pass,
+) (methodName string, queryArgIndex int) <span class="cov8" title="1">{
+        selExpr, isSelector := call.Fun.(*ast.SelectorExpr)
+        if !isSelector || selExpr.Sel == nil </span><span class="cov8" title="1">{
+                return "", 0
+        }</span>
+
+        <span class="cov8" title="1">methodName = selExpr.Sel.Name
+
+        queryArgIndex = getQueryArgIndex(methodName)
+        if queryArgIndex == -1 </span><span class="cov8" title="1">{
+                return "", 0
+        }</span>
+
+        // Verify it's called on a Database or Transaction type
+        <span class="cov8" title="1">xType := pass.TypesInfo.TypeOf(selExpr.X)
+        if xType == nil </span><span class="cov0" title="0">{
+                return "", 0
+        }</span>
+
+        <span class="cov8" title="1">if isQueryReceiverType(xType, pass) </span><span class="cov8" title="1">{
+                return methodName, queryArgIndex
+        }</span>
+
+        <span class="cov0" title="0">return "", 0</span>
+}
+
+// getQueryArgIndex returns the index of the query argument for a given method name,
+// or -1 if the method is not a query method.
+func getQueryArgIndex(methodName string) int <span class="cov8" title="1">{
+        switch methodName </span>{
+        case methodQuery, methodQueryBatch, methodValidateQuery, methodExplainQuery:<span class="cov8" title="1">
+                return 1</span>
+        default:<span class="cov8" title="1">
+                return -1</span>
+        }
+}
+
+// isQueryReceiverType checks if the given type is a Database or Transaction type.
+func isQueryReceiverType(xType types.Type, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        // Try to find the arangodb package and get Database and Transaction types
+        dbType, trxType := getArangoDBTypes(pass)
+
+        if dbType != nil &amp;&amp; types.AssignableTo(xType, dbType) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        <span class="cov8" title="1">if trxType != nil &amp;&amp; types.AssignableTo(xType, trxType) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // Fallback: direct receiver type match
+        <span class="cov0" title="0">receiverTypeStr := xType.String()
+
+        return strings.HasSuffix(receiverTypeStr, arangoDatabaseTypeSuffix) ||
+                strings.HasSuffix(receiverTypeStr, arangoTransactionTypeSuffix)</span>
+}
+
+// getArangoDBTypes retrieves the Database and Transaction types from the arangodb package.
+func getArangoDBTypes(pass *analysis.Pass) (dbType, trxType types.Type) <span class="cov8" title="1">{
+        for _, imp := range pass.Pkg.Imports() </span><span class="cov8" title="1">{
+                if !strings.HasSuffix(imp.Path(), arangoPackageSuffix) </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">dbType = lookupType(imp, "Database")
+                trxType = lookupType(imp, "Transaction")
+
+                break</span>
+        }
+
+        <span class="cov8" title="1">return dbType, trxType</span>
+}
+
+// lookupType looks up a type by name in a package scope.
+func lookupType(pkg *types.Package, name string) types.Type <span class="cov8" title="1">{
+        obj := pkg.Scope().Lookup(name)
+        if obj == nil </span><span class="cov0" title="0">{
+                return nil
+        }</span>
+
+        <span class="cov8" title="1">tn, typeOK := obj.(*types.TypeName)
+        if !typeOK </span><span class="cov0" title="0">{
+                return nil
+        }</span>
+
+        <span class="cov8" title="1">return tn.Type()</span>
+}
+
+// shouldReportMissingAllowImplicit returns true when the provided 3rd argument
+// expression should trigger the "missing AllowImplicit" diagnostic, and false
+// when the argument is known to have AllowImplicit set (or when we must stay
+// conservative and avoid reporting).
+func shouldReportMissingAllowImplicit(
+        arg ast.Expr,
+        pass *analysis.Pass,
+        stack []ast.Node,
+        callPos token.Pos,
+) bool <span class="cov8" title="1">{
+        switch optsExpr := arg.(type) </span>{
+        case *ast.Ident:<span class="cov8" title="1">
+                // direct identifier or nil
+                if isNilIdent(optsExpr) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+
+                <span class="cov8" title="1">return !hasAllowImplicitForIdent(optsExpr, pass, stack, callPos)</span>
+
+        case *ast.UnaryExpr:<span class="cov8" title="1">
+                // &amp;CompositeLit or &amp;ident or &amp;index
+                if has, ok := compositeAllowsImplicit(optsExpr); ok </span><span class="cov8" title="1">{
+                        return !has
+                }</span>
+                // not a composite literal, try &amp;ident
+                <span class="cov8" title="1">if id, ok := optsExpr.X.(*ast.Ident); ok </span><span class="cov8" title="1">{
+                        return !hasAllowImplicitForIdent(id, pass, stack, callPos)
+                }</span>
+                // not &amp;ident, try &amp;index (e.g., &amp;arr[i])
+                <span class="cov8" title="1">if idx, ok := optsExpr.X.(*ast.IndexExpr); ok </span><span class="cov8" title="1">{
+                        return !hasAllowImplicitForIndex(idx, pass, stack, callPos)
+                }</span>
+                // Unknown &amp;shape: stay conservative (do not report)
+                <span class="cov0" title="0">return false</span>
+
+        case *ast.SelectorExpr:<span class="cov8" title="1">
+                // s.opts (or nested) passed as options
+                return !hasAllowImplicitForSelector(optsExpr, pass, stack, callPos)</span>
+
+        case *ast.IndexExpr:<span class="cov8" title="1">
+                // opts passed as an indexed element, e.g., arr[i]
+                return !hasAllowImplicitForIndex(optsExpr, pass, stack, callPos)</span>
+
+        case *ast.CallExpr:<span class="cov8" title="1">
+                // Typed conversion like (*arangodb.BeginTransactionOptions)(nil)
+                if isTypeConversionToTxnOptionsPtrNil(optsExpr, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+                // For other calls (factory/helpers), we stay conservative to avoid false positives.
+                <span class="cov8" title="1">return false</span>
+        }
+
+        // Default: unknown expression shapes — stay conservative and do not report.
+        <span class="cov0" title="0">return false</span>
+}
+
+func unwrapParens(arg ast.Expr) ast.Expr <span class="cov8" title="1">{
+        for </span><span class="cov8" title="1">{
+                switch pe := arg.(type) </span>{
+                case *ast.ParenExpr:<span class="cov8" title="1">
+                        arg = pe.X</span>
+                default:<span class="cov8" title="1">
+                        return arg</span>
+                }
+        }
+}
+
+// isNilIdent reports whether e is an identifier named "nil".
+func isNilIdent(e ast.Expr) bool <span class="cov8" title="1">{
+        id, ok := e.(*ast.Ident)
+
+        return ok &amp;&amp; id.Name == "nil"
+}</span>
+
+// isAllowImplicitSelector reports whether s selects the AllowImplicit field.
+func isAllowImplicitSelector(s *ast.SelectorExpr) bool <span class="cov8" title="1">{
+        return s != nil &amp;&amp; s.Sel != nil &amp;&amp; s.Sel.Name == allowImplicitFieldName
+}</span>
+
+// shouldReportQueryConcatenation returns true when the query string argument
+// appears to be built using concatenation or fmt.Sprintf, which could lead to
+// SQL injection vulnerabilities. Returns false when the query is a static string
+// or we cannot determine its construction (conservative approach).
+func shouldReportQueryConcatenation(
+        arg ast.Expr,
+        pass *analysis.Pass,
+        stack []ast.Node,
+        callPos token.Pos,
+) bool <span class="cov8" title="1">{
+        // Direct concatenation: "query" + var
+        if isConcatenatedString(arg) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // fmt.Sprintf call
+        <span class="cov8" title="1">if isFmtSprintfCall(arg, pass) </span><span class="cov0" title="0">{
+                return true
+        }</span>
+
+        // Variable that was assigned a concatenated string
+        <span class="cov8" title="1">if ident, ok := arg.(*ast.Ident); ok </span><span class="cov8" title="1">{
+                return wasBuiltWithConcatenation(ident, pass, stack, callPos)
+        }</span>
+
+        // Conservative: unknown expression shape, don't report
+        <span class="cov8" title="1">return false</span>
+}
+
+// isConcatenatedString checks if expr is a binary expression using + operator
+// that involves at least one non-literal operand (indicating variable interpolation).
+func isConcatenatedString(expr ast.Expr) bool <span class="cov8" title="1">{
+        expr = unwrapParens(expr)
+
+        binExpr, ok := expr.(*ast.BinaryExpr)
+        if !ok </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">if binExpr.Op != token.ADD </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        // Recursively check both sides
+        <span class="cov8" title="1">leftIsAllLiteral := isAllStringLiterals(binExpr.X)
+        rightIsAllLiteral := isAllStringLiterals(binExpr.Y)
+
+        // If both sides are only string literals (recursively), this is safe static concatenation
+        if leftIsAllLiteral &amp;&amp; rightIsAllLiteral </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        // At least one side involves non-literal content, so it's unsafe
+        <span class="cov8" title="1">return true</span>
+}
+
+// isAllStringLiterals recursively checks if expr consists only of string literals
+// (including nested concatenations of string literals).
+func isAllStringLiterals(expr ast.Expr) bool <span class="cov8" title="1">{
+        expr = unwrapParens(expr)
+
+        // Base case: string literal
+        if isStringLiteral(expr) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // Recursive case: binary expression with +
+        <span class="cov8" title="1">if binExpr, ok := expr.(*ast.BinaryExpr); ok &amp;&amp; binExpr.Op == token.ADD </span><span class="cov8" title="1">{
+                return isAllStringLiterals(binExpr.X) &amp;&amp; isAllStringLiterals(binExpr.Y)
+        }</span>
+
+        // Anything else (ident, call, etc.) is not a literal
+        <span class="cov8" title="1">return false</span>
+}
+
+// isStringLiteral checks if expr is a basic string literal (unwrapping parens).
+func isStringLiteral(expr ast.Expr) bool <span class="cov8" title="1">{
+        expr = unwrapParens(expr)
+        lit, ok := expr.(*ast.BasicLit)
+
+        return ok &amp;&amp; lit.Kind == token.STRING
+}</span>
+
+// isFmtSprintfCall checks if expr is a call to fmt.Sprintf or similar formatting function.
+func isFmtSprintfCall(expr ast.Expr, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        expr = unwrapParens(expr)
+
+        call, isCallExpr := expr.(*ast.CallExpr)
+        if !isCallExpr </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">selExpr, isSelectorExpr := call.Fun.(*ast.SelectorExpr)
+        if !isSelectorExpr </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        // Check if it's a Sprintf-like method
+        <span class="cov8" title="1">methodName := selExpr.Sel.Name
+        if methodName != "Sprintf" </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        // Check if the receiver is from the fmt package
+        <span class="cov8" title="1">if ident, isIdent := selExpr.X.(*ast.Ident); isIdent </span><span class="cov8" title="1">{
+                if obj := pass.TypesInfo.ObjectOf(ident); obj != nil </span><span class="cov8" title="1">{
+                        if pkgName, isPkgName := obj.(*types.PkgName); isPkgName </span><span class="cov8" title="1">{
+                                return pkgName.Imported().Path() == fmtPackagePath
+                        }</span>
+                }
+        }
+
+        <span class="cov0" title="0">return false</span>
+}
+
+// wasBuiltWithConcatenation checks if an identifier was assigned a value
+// that involves string concatenation or fmt.Sprintf.
+func wasBuiltWithConcatenation(
+        id *ast.Ident,
+        pass *analysis.Pass,
+        stack []ast.Node,
+        callPos token.Pos,
+) bool <span class="cov8" title="1">{
+        obj := pass.TypesInfo.ObjectOf(id)
+        if obj == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">blocks := ancestorBlocks(stack)
+
+        // Scan prior statements for assignments to this identifier
+        found := scanPriorStatements(blocks, callPos, func(stmt ast.Stmt) bool </span><span class="cov8" title="1">{
+                return stmtAssignsConcatenation(stmt, obj, pass)
+        }</span>)
+
+        <span class="cov8" title="1">if found </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // Check package-level variable declarations
+        <span class="cov8" title="1">return packageVarHasConcatenation(pass, obj)</span>
+}
+
+// stmtAssignsConcatenation checks if stmt assigns a concatenated string to the given object.
+func stmtAssignsConcatenation(stmt ast.Stmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        // Handle regular assignment statements
+        if assign, isAssign := stmt.(*ast.AssignStmt); isAssign </span><span class="cov8" title="1">{
+                return assignStmtAssignsConcatenation(assign, obj, pass)
+        }</span>
+
+        // Handle var declarations with initialization
+        <span class="cov8" title="1">if declStmt, isDeclStmt := stmt.(*ast.DeclStmt); isDeclStmt </span><span class="cov8" title="1">{
+                return declStmtAssignsConcatenation(declStmt, obj, pass)
+        }</span>
+
+        // Handle control flow structures
+        <span class="cov8" title="1">switch stmtTyped := stmt.(type) </span>{
+        case *ast.IfStmt:<span class="cov8" title="1">
+                return ifStmtAssignsConcatenation(stmtTyped, obj, pass)</span>
+        case *ast.ForStmt:<span class="cov0" title="0">
+                return forStmtAssignsConcatenation(stmtTyped, obj, pass)</span>
+        case *ast.RangeStmt:<span class="cov8" title="1">
+                return rangeStmtAssignsConcatenation(stmtTyped, obj, pass)</span>
+        case *ast.SwitchStmt:<span class="cov0" title="0">
+                return switchStmtAssignsConcatenation(stmtTyped, obj, pass)</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// assignStmtAssignsConcatenation checks if an assignment statement assigns concatenation to obj.
+func assignStmtAssignsConcatenation(
+        assign *ast.AssignStmt,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov8" title="1">{
+        for lhsIndex, lhs := range assign.Lhs </span><span class="cov8" title="1">{
+                lhsIdent, isIdent := lhs.(*ast.Ident)
+                if !isIdent </span><span class="cov0" title="0">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">if pass.TypesInfo.ObjectOf(lhsIdent) != obj </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                // Find corresponding RHS
+                <span class="cov8" title="1">rhs := getRHSForLHS(assign, lhsIndex)
+                if rhs == nil </span><span class="cov0" title="0">{
+                        continue</span>
+                }
+
+                // Check if RHS involves concatenation
+                <span class="cov8" title="1">if isConcatenatedString(rhs) || isFmtSprintfCall(rhs, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+
+                // Check for compound assignment (+=)
+                // Only flag if RHS is not a static string literal
+                <span class="cov8" title="1">if assign.Tok == token.ADD_ASSIGN </span><span class="cov8" title="1">{
+                        // Safe if adding only static string literals
+                        if !isStringLiteral(rhs) </span><span class="cov0" title="0">{
+                                return true
+                        }</span>
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// getRHSForLHS returns the RHS expression corresponding to the LHS at the given index.
+func getRHSForLHS(assign *ast.AssignStmt, lhsIndex int) ast.Expr <span class="cov8" title="1">{
+        switch </span>{
+        case len(assign.Rhs) == len(assign.Lhs):<span class="cov8" title="1">
+                return assign.Rhs[lhsIndex]</span>
+        case len(assign.Rhs) == 1:<span class="cov8" title="1">
+                return assign.Rhs[0]</span>
+        default:<span class="cov0" title="0">
+                return nil</span>
+        }
+}
+
+// declStmtAssignsConcatenation checks if a declaration statement initializes obj with concatenation.
+func declStmtAssignsConcatenation(
+        declStmt *ast.DeclStmt,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov8" title="1">{
+        genDecl, isGenDecl := declStmt.Decl.(*ast.GenDecl)
+        if !isGenDecl || genDecl.Tok != token.VAR </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">for _, spec := range genDecl.Specs </span><span class="cov8" title="1">{
+                valueSpec, isValueSpec := spec.(*ast.ValueSpec)
+                if !isValueSpec </span><span class="cov0" title="0">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">if varDeclHasConcatenation(valueSpec, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// varDeclHasConcatenation checks if a variable declaration initializes with concatenation.
+func varDeclHasConcatenation(valueSpec *ast.ValueSpec, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        targetIndex := -1
+
+        for nameIndex, name := range valueSpec.Names </span><span class="cov8" title="1">{
+                if pass.TypesInfo.ObjectOf(name) == obj </span><span class="cov8" title="1">{
+                        targetIndex = nameIndex
+
+                        break</span>
+                }
+        }
+
+        <span class="cov8" title="1">if targetIndex == -1 </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">rhsValue := getRHSValueForIndex(valueSpec, targetIndex)
+        if rhsValue == nil </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">return isConcatenatedString(rhsValue) || isFmtSprintfCall(rhsValue, pass)</span>
+}
+
+// getRHSValueForIndex returns the RHS value for a given index in a value spec.
+func getRHSValueForIndex(valueSpec *ast.ValueSpec, targetIndex int) ast.Expr <span class="cov8" title="1">{
+        switch </span>{
+        case targetIndex &lt; len(valueSpec.Values):<span class="cov8" title="1">
+                return valueSpec.Values[targetIndex]</span>
+        case len(valueSpec.Values) == 1:<span class="cov0" title="0">
+                return valueSpec.Values[0]</span>
+        default:<span class="cov8" title="1">
+                return nil</span>
+        }
+}
+
+// packageVarHasConcatenation checks if a package-level variable is initialized with concatenation.
+func packageVarHasConcatenation(pass *analysis.Pass, obj types.Object) bool <span class="cov8" title="1">{
+        for _, f := range pass.Files </span><span class="cov8" title="1">{
+                for _, decl := range f.Decls </span><span class="cov8" title="1">{
+                        genDecl, ok := decl.(*ast.GenDecl)
+                        if !ok || genDecl.Tok != token.VAR </span><span class="cov8" title="1">{
+                                continue</span>
+                        }
+
+                        <span class="cov8" title="1">for _, spec := range genDecl.Specs </span><span class="cov8" title="1">{
+                                valueSpec, ok := spec.(*ast.ValueSpec)
+                                if !ok </span><span class="cov0" title="0">{
+                                        continue</span>
+                                }
+
+                                <span class="cov8" title="1">if varDeclHasConcatenation(valueSpec, obj, pass) </span><span class="cov0" title="0">{
+                                        return true
+                                }</span>
+                        }
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// Control flow helpers for concatenation detection.
+func ifStmtAssignsConcatenation(stmt *ast.IfStmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        for _, s := range stmt.Body.List </span><span class="cov8" title="1">{
+                if stmtAssignsConcatenation(s, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">if stmt.Else != nil </span><span class="cov8" title="1">{
+                switch elseNode := stmt.Else.(type) </span>{
+                case *ast.BlockStmt:<span class="cov8" title="1">
+                        for _, s := range elseNode.List </span><span class="cov8" title="1">{
+                                if stmtAssignsConcatenation(s, obj, pass) </span><span class="cov0" title="0">{
+                                        return true
+                                }</span>
+                        }
+                case *ast.IfStmt:<span class="cov0" title="0">
+                        if stmtAssignsConcatenation(elseNode, obj, pass) </span><span class="cov0" title="0">{
+                                return true
+                        }</span>
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+func forStmtAssignsConcatenation(stmt *ast.ForStmt, obj types.Object, pass *analysis.Pass) bool <span class="cov0" title="0">{
+        if assign, ok := stmt.Init.(*ast.AssignStmt); ok </span><span class="cov0" title="0">{
+                if stmtAssignsConcatenation(assign, obj, pass) </span><span class="cov0" title="0">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov0" title="0">for _, s := range stmt.Body.List </span><span class="cov0" title="0">{
+                if stmtAssignsConcatenation(s, obj, pass) </span><span class="cov0" title="0">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov0" title="0">return false</span>
+}
+
+func rangeStmtAssignsConcatenation(
+        stmt *ast.RangeStmt,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov8" title="1">{
+        if stmt == nil || stmt.Body == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">for _, s := range stmt.Body.List </span><span class="cov8" title="1">{
+                if stmtAssignsConcatenation(s, obj, pass) </span><span class="cov0" title="0">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+func switchStmtAssignsConcatenation(
+        stmt *ast.SwitchStmt,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov0" title="0">{
+        if assign, ok := stmt.Init.(*ast.AssignStmt); ok </span><span class="cov0" title="0">{
+                if stmtAssignsConcatenation(assign, obj, pass) </span><span class="cov0" title="0">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov0" title="0">for _, cc := range stmt.Body.List </span><span class="cov0" title="0">{
+                if clause, ok := cc.(*ast.CaseClause); ok </span><span class="cov0" title="0">{
+                        for _, s := range clause.Body </span><span class="cov0" title="0">{
+                                if stmtAssignsConcatenation(s, obj, pass) </span><span class="cov0" title="0">{
+                                        return true
+                                }</span>
+                        }
+                }
+        }
+
+        <span class="cov0" title="0">return false</span>
+}
+
+// isBeginTransaction reports whether call is a call to arangodb.Database.BeginTransaction.
+// It prefers selection-based detection via TypesInfo.Selections to support wrappers or
+// types that embed arangodb.Database. If selection info is unavailable, it falls back
+// to checking the receiver type's string suffix for .../arangodb.Database to handle
+// aliases or named types that preserve the type name.
+func isBeginTransaction(call *ast.CallExpr, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        selExpr, isSelector := call.Fun.(*ast.SelectorExpr)
+        if !isSelector </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">if selExpr.Sel == nil || selExpr.Sel.Name != methodBeginTransaction </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        // Validate expected args count with extracted constant for clarity
+        <span class="cov8" title="1">if len(call.Args) != expectedBeginTxnArgs </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">xType := pass.TypesInfo.TypeOf(selExpr.X)
+        if xType == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        // Try to find the arangodb package in the current package imports and get the Database type.
+        <span class="cov8" title="1">var dbType types.Type
+
+        for _, imp := range pass.Pkg.Imports() </span><span class="cov8" title="1">{
+                if strings.HasSuffix(imp.Path(), arangoPackageSuffix) </span><span class="cov8" title="1">{
+                        if obj := imp.Scope().Lookup("Database"); obj != nil </span><span class="cov8" title="1">{
+                                if tn, ok := obj.(*types.TypeName); ok </span><span class="cov8" title="1">{
+                                        dbType = tn.Type()
+                                }</span>
+                        }
+
+                        <span class="cov8" title="1">break</span>
+                }
+        }
+
+        <span class="cov8" title="1">if dbType != nil </span><span class="cov8" title="1">{
+                // If the receiver's type is assignable to arangodb.Database, it's a valid BeginTransaction call.
+                if types.AssignableTo(xType, dbType) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        // Last resort: direct receiver type match or alias that preserves the type name suffix
+        <span class="cov8" title="1">return strings.HasSuffix(xType.String(), arangoDatabaseTypeSuffix)</span>
+}
+
+// hasAllowImplicitForSelector checks if a selector expression (e.g., s.opts)
+// has had its AllowImplicit field set prior to the call position within
+// the nearest or any ancestor block. This is a conservative intra-procedural check.
+func hasAllowImplicitForSelector(
+        sel *ast.SelectorExpr,
+        pass *analysis.Pass,
+        stack []ast.Node,
+        callPos token.Pos,
+) bool <span class="cov8" title="1">{
+        // Special case: selector rooted at an index expression, e.g., arr[i].opts.
+        // In this case we must match both the base array/slice object and the specific index.
+        if innerIdx, ok := sel.X.(*ast.IndexExpr); ok </span><span class="cov8" title="1">{
+                blocks := ancestorBlocks(stack)
+
+                return scanPriorStatements(blocks, callPos, func(stmt ast.Stmt) bool </span><span class="cov8" title="1">{
+                        return setsAllowImplicitForIndex(stmt, innerIdx, pass)
+                }</span>)
+        }
+
+        // Try to resolve the root identifier normally (handles ident, parens, star, chained selectors)
+        <span class="cov8" title="1">root := rootIdent(sel)
+
+        // Fallback: selector rooted indirectly via slice/index (e.g., arr[1:].opts)
+        if root == nil </span><span class="cov8" title="1">{
+                if innerIdx, ok := sel.X.(*ast.IndexExpr); ok </span><span class="cov0" title="0">{
+                        root = rootIdent(innerIdx.X)
+                }</span>
+        }
+
+        <span class="cov8" title="1">if root == nil </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">rootObj := pass.TypesInfo.ObjectOf(root)
+        if rootObj == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">blocks := ancestorBlocks(stack)
+
+        return scanPriorStatements(blocks, callPos, func(stmt ast.Stmt) bool </span><span class="cov8" title="1">{
+                return setsAllowImplicitForObjectInAssign(stmt, rootObj, pass)
+        }</span>)
+}
+
+// setsAllowImplicitForObjectInAssign reports true if the statement assigns to
+// X.AllowImplicit and the root identifier of X matches the provided object.
+func setsAllowImplicitForObjectInAssign(stmt ast.Stmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        assign, ok := stmt.(*ast.AssignStmt)
+        if !ok </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">for _, lhs := range assign.Lhs </span><span class="cov8" title="1">{
+                sel, ok := lhs.(*ast.SelectorExpr)
+                if !ok </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">if !isAllowImplicitSelector(sel) </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                // Try standard root resolution first (ident, parens, star, chained selectors)
+                <span class="cov8" title="1">if r := rootIdent(sel.X); r != nil </span><span class="cov8" title="1">{
+                        if pass.TypesInfo.ObjectOf(r) == obj </span><span class="cov8" title="1">{
+                                return true
+                        }</span>
+
+                        // Not the same object; proceed to next LHS
+                        <span class="cov8" title="1">continue</span>
+                }
+
+                // Handle index expression roots like arr[i].AllowImplicit
+                <span class="cov0" title="0">if idx, ok := sel.X.(*ast.IndexExpr); ok </span><span class="cov0" title="0">{
+                        if root := rootIdent(idx.X); root != nil &amp;&amp; pass.TypesInfo.ObjectOf(root) == obj </span><span class="cov0" title="0">{
+                                return true
+                        }</span>
+                }
+                // Handle nested selector rooted by an index expression, e.g., arr[i].opts.AllowImplicit
+                <span class="cov0" title="0">if innerSel, ok := sel.X.(*ast.SelectorExpr); ok </span><span class="cov0" title="0">{
+                        if idx, ok := innerSel.X.(*ast.IndexExpr); ok </span><span class="cov0" title="0">{
+                                if root := rootIdent(idx.X); root != nil &amp;&amp; pass.TypesInfo.ObjectOf(root) == obj </span><span class="cov0" title="0">{
+                                        return true
+                                }</span>
+                        }
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// hasAllowImplicitForIdent checks whether the given identifier (variable or pointer to options)
+// has the AllowImplicit option explicitly set before the call position within the nearest or any ancestor block.
+func hasAllowImplicitForIdent(
+        id *ast.Ident,
+        pass *analysis.Pass,
+        stack []ast.Node,
+        callPos token.Pos,
+) bool <span class="cov8" title="1">{
+        obj := pass.TypesInfo.ObjectOf(id)
+        if obj == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">blocks := ancestorBlocks(stack)
+        // Walk from the nearest block outward and scan statements before the call position
+        if scanPriorStatements(blocks, callPos, func(stmt ast.Stmt) bool </span><span class="cov8" title="1">{
+                return stmtSetsAllowImplicitForObj(stmt, obj, pass)
+        }</span>) <span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // If not found in local/ancestor blocks, also check for package-level (global)
+        // variable declarations that initialize AllowImplicit.
+        <span class="cov8" title="1">if hasAllowImplicitForPackageVar(pass, obj) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// ancestorBlocks returns the list of enclosing blocks for the current node, from
+// nearest to outermost. This supports intra-procedural, flow-sensitive scans of
+// statements that occur before the call site.
+func ancestorBlocks(stack []ast.Node) []*ast.BlockStmt <span class="cov8" title="1">{
+        var blks []*ast.BlockStmt
+        for i := len(stack) - 1; i &gt;= 0; i-- </span><span class="cov8" title="1">{
+                if blk, ok := stack[i].(*ast.BlockStmt); ok </span><span class="cov8" title="1">{
+                        blks = append(blks, blk)
+                }</span>
+        }
+
+        <span class="cov8" title="1">return blks</span>
+}
+
+// scanPriorStatements iterates statements in the provided blocks in lexical order,
+// visiting only statements that appear before the provided 'until' position. It stops
+// early and returns true when visit returns true.
+func scanPriorStatements(blocks []*ast.BlockStmt, until token.Pos, visit func(ast.Stmt) bool) bool <span class="cov8" title="1">{
+        for _, blk := range blocks </span><span class="cov8" title="1">{
+                for _, stmt := range blk.List </span><span class="cov8" title="1">{
+                        if stmt == nil </span><span class="cov0" title="0">{
+                                continue</span>
+                        }
+
+                        <span class="cov8" title="1">if stmt.Pos() &gt;= until </span><span class="cov8" title="1">{
+                                break</span>
+                        }
+
+                        <span class="cov8" title="1">if visit(stmt) </span><span class="cov8" title="1">{
+                                return true
+                        }</span>
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+func initHasAllowImplicitForObj(
+        assign *ast.AssignStmt,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov8" title="1">{
+        // find the RHS corresponding to our obj
+        for lhsIndex, lhs := range assign.Lhs </span><span class="cov8" title="1">{
+                id, ok := lhs.(*ast.Ident)
+                if !ok </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">if pass.TypesInfo.ObjectOf(id) != obj </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">var rhsValue ast.Expr
+
+                switch </span>{
+                case len(assign.Rhs) == len(assign.Lhs):<span class="cov8" title="1">
+                        rhsValue = assign.Rhs[lhsIndex]</span>
+                case len(assign.Rhs) == 1:<span class="cov0" title="0">
+                        rhsValue = assign.Rhs[0]</span>
+                default:<span class="cov0" title="0">
+                        continue</span>
+                }
+
+                // Check for AllowImplicit in either &amp;CompositeLit or CompositeLit via helper
+                <span class="cov8" title="1">if has, ok := compositeAllowsImplicit(rhsValue); ok </span><span class="cov8" title="1">{
+                        return has
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+func declInitHasAllowImplicitForObj(stmt ast.Stmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        declStmt, isDeclStmt := stmt.(*ast.DeclStmt)
+        if !isDeclStmt </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">genDecl, isGenDecl := declStmt.Decl.(*ast.GenDecl)
+        if !isGenDecl || genDecl.Tok != token.VAR </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">for _, spec := range genDecl.Specs </span><span class="cov8" title="1">{
+                valueSpec, isValueSpec := spec.(*ast.ValueSpec)
+                if !isValueSpec </span><span class="cov0" title="0">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">if valueSpecHasAllowImplicitForObj(valueSpec, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+func valueSpecHasAllowImplicitForObj(
+        valueSpec *ast.ValueSpec,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov8" title="1">{
+        // find the index corresponding to our obj
+        targetIndex := -1
+
+        for i, name := range valueSpec.Names </span><span class="cov8" title="1">{
+                if pass.TypesInfo.ObjectOf(name) == obj </span><span class="cov8" title="1">{
+                        targetIndex = i
+
+                        break</span>
+                }
+        }
+
+        <span class="cov8" title="1">if targetIndex == -1 </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        // pick the value expression for this name
+        <span class="cov8" title="1">var rhsValue ast.Expr
+
+        switch </span>{
+        case targetIndex &lt; len(valueSpec.Values):<span class="cov8" title="1">
+                rhsValue = valueSpec.Values[targetIndex]</span>
+        case len(valueSpec.Values) == 1:<span class="cov0" title="0">
+                rhsValue = valueSpec.Values[0]</span>
+        default:<span class="cov8" title="1">
+                return false</span>
+        }
+
+        // Check for AllowImplicit in either &amp;CompositeLit or CompositeLit via helper
+        <span class="cov8" title="1">if has, ok := compositeAllowsImplicit(rhsValue); ok </span><span class="cov8" title="1">{
+                return has
+        }</span>
+
+        <span class="cov0" title="0">return false</span>
+}
+
+func stmtSetsAllowImplicitForObj(stmt ast.Stmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        // Direct assignment like opts.AllowImplicit = true
+        if setsAllowImplicitForObjectInAssign(stmt, obj, pass) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // Variable initialization via assignment (short var or regular assignment)
+        <span class="cov8" title="1">if assign, ok := stmt.(*ast.AssignStmt); ok </span><span class="cov8" title="1">{
+                if initHasAllowImplicitForObj(assign, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        // Variable declaration with initialization
+        <span class="cov8" title="1">if declInitHasAllowImplicitForObj(stmt, obj, pass) </span><span class="cov8" title="1">{
+                return true
+        }</span>
+
+        // Control-flow constructs that may contain relevant prior mutations/initializations
+        <span class="cov8" title="1">switch stmtNode := stmt.(type) </span>{
+        case *ast.IfStmt:<span class="cov8" title="1">
+                if handleIfAllowImplicit(stmtNode, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        case *ast.ForStmt:<span class="cov8" title="1">
+                if handleForAllowImplicit(stmtNode, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        case *ast.RangeStmt:<span class="cov8" title="1">
+                if handleRangeAllowImplicit(stmtNode, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        case *ast.SwitchStmt:<span class="cov8" title="1">
+                if handleSwitchAllowImplicit(stmtNode, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// rootIdent returns the underlying identifier by peeling parens, stars,
+// selectors, index, and slice expressions. It is intended for cases where we
+// must resolve the base collection identifier behind arr[i], arr[1:], etc.
+func rootIdent(expr ast.Expr) *ast.Ident <span class="cov8" title="1">{
+        for </span><span class="cov8" title="1">{
+                switch typedExpr := expr.(type) </span>{
+                case *ast.Ident:<span class="cov8" title="1">
+                        return typedExpr</span>
+                case *ast.ParenExpr:<span class="cov8" title="1">
+                        expr = typedExpr.X</span>
+                case *ast.StarExpr:<span class="cov8" title="1">
+                        expr = typedExpr.X</span>
+                case *ast.SelectorExpr:<span class="cov8" title="1">
+                        expr = typedExpr.X</span>
+                case *ast.IndexExpr:<span class="cov0" title="0">
+                        expr = typedExpr.X</span>
+                case *ast.SliceExpr:<span class="cov0" title="0">
+                        expr = typedExpr.X</span>
+                default:<span class="cov8" title="1">
+                        return nil</span>
+                }
+        }
+}
+
+// isTypeConversionToTxnOptionsPtrNil reports whether call is a type conversion to a
+// pointer type with a single nil argument, e.g. (*arangodb.BeginTransactionOptions)(nil).
+// This recognizes explicit nil options passed via a cast.
+func isTypeConversionToTxnOptionsPtrNil(call *ast.CallExpr, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        // single arg must be a nil identifier
+        if len(call.Args) != 1 </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">if !isNilIdent(call.Args[0]) </span><span class="cov8" title="1">{
+                return false
+        }</span>
+        // Check the target type is a pointer type
+        <span class="cov8" title="1">if t := pass.TypesInfo.TypeOf(call.Fun); t != nil </span><span class="cov8" title="1">{
+                if _, ok := t.(*types.Pointer); ok </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+        // Fallback to a syntactic check
+        <span class="cov8" title="1">fun := call.Fun
+        for </span><span class="cov8" title="1">{
+                if p, ok := fun.(*ast.ParenExpr); ok </span><span class="cov0" title="0">{
+                        fun = p.X
+
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">break</span>
+        }
+
+        <span class="cov8" title="1">_, ok := fun.(*ast.StarExpr)
+
+        return ok</span>
+}
+
+// hasAllowImplicitForPackageVar scans all files for top-level var declarations
+// of the given object and returns true if its initialization sets AllowImplicit.
+func hasAllowImplicitForPackageVar(pass *analysis.Pass, obj types.Object) bool <span class="cov8" title="1">{
+        // Only variables can be relevant here, but the object identity check below
+        // will safely no-op for others.
+        for _, f := range pass.Files </span><span class="cov8" title="1">{
+                for _, decl := range f.Decls </span><span class="cov8" title="1">{
+                        genDecl, ok := decl.(*ast.GenDecl)
+                        if !ok || genDecl.Tok != token.VAR </span><span class="cov8" title="1">{
+                                continue</span>
+                        }
+
+                        <span class="cov8" title="1">for _, spec := range genDecl.Specs </span><span class="cov8" title="1">{
+                                valueSpec, ok := spec.(*ast.ValueSpec)
+                                if !ok </span><span class="cov0" title="0">{
+                                        continue</span>
+                                }
+
+                                <span class="cov8" title="1">if valueSpecHasAllowImplicitForObj(valueSpec, obj, pass) </span><span class="cov8" title="1">{
+                                        return true
+                                }</span>
+                        }
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// compositeAllowsImplicit reports whether expr is a composite literal (or address-of one)
+// that contains a KeyValueExpr with key ident named allowImplicitFieldName ("AllowImplicit").
+// It returns (has, ok) where ok indicates the expression was a recognized composite literal shape.
+func compositeAllowsImplicit(expr ast.Expr) (bool, bool) <span class="cov8" title="1">{
+        expr = unwrapParens(expr)
+
+        // handle address-of &amp;CompositeLit
+        if ue, ok := expr.(*ast.UnaryExpr); ok </span><span class="cov8" title="1">{
+                expr = unwrapParens(ue.X)
+        }</span>
+
+        // handle CompositeLit
+        <span class="cov8" title="1">if cl, ok := expr.(*ast.CompositeLit); ok </span><span class="cov8" title="1">{
+                for _, elt := range cl.Elts </span><span class="cov8" title="1">{
+                        if kv, ok := elt.(*ast.KeyValueExpr); ok </span><span class="cov8" title="1">{
+                                if ident, ok := kv.Key.(*ast.Ident); ok &amp;&amp; ident.Name == allowImplicitFieldName </span><span class="cov8" title="1">{
+                                        return true, true
+                                }</span>
+                        }
+                }
+
+                <span class="cov8" title="1">return false, true</span>
+        }
+
+        <span class="cov8" title="1">return false, false</span>
+}
+
+// handleIfAllowImplicit scans the if statement's body and else branches for assignments or initializations
+// that set AllowImplicit for the given object. Behavior mirrors the inline logic previously in
+// stmtSetsAllowImplicitForObj; extracted for readability only.
+func handleIfAllowImplicit(stmtNode *ast.IfStmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        // Recurse into body statements
+        for _, st := range stmtNode.Body.List </span><span class="cov8" title="1">{
+                if stmtSetsAllowImplicitForObj(st, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+        // Else can be another IfStmt (else-if) or a BlockStmt
+        <span class="cov8" title="1">switch elseNode := stmtNode.Else.(type) </span>{
+        case *ast.BlockStmt:<span class="cov8" title="1">
+                for _, st := range elseNode.List </span><span class="cov8" title="1">{
+                        if stmtSetsAllowImplicitForObj(st, obj, pass) </span><span class="cov8" title="1">{
+                                return true
+                        }</span>
+                }
+        case *ast.IfStmt:<span class="cov8" title="1">
+                if stmtSetsAllowImplicitForObj(elseNode, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// handleForAllowImplicit scans a for statement's init and body for relevant initializations/assignments.
+func handleForAllowImplicit(stmtNode *ast.ForStmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        // e.g., for i := 0; i &lt; n; i++ { opts.AllowImplicit = true }
+        if assign, ok := stmtNode.Init.(*ast.AssignStmt); ok </span><span class="cov8" title="1">{
+                if initHasAllowImplicitForObj(assign, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">for _, st := range stmtNode.Body.List </span><span class="cov8" title="1">{
+                if stmtSetsAllowImplicitForObj(st, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// handleSwitchAllowImplicit scans a switch statement's init and case bodies.
+func handleSwitchAllowImplicit(
+        stmtNode *ast.SwitchStmt,
+        obj types.Object,
+        pass *analysis.Pass,
+) bool <span class="cov8" title="1">{
+        if assign, ok := stmtNode.Init.(*ast.AssignStmt); ok </span><span class="cov8" title="1">{
+                if initHasAllowImplicitForObj(assign, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">for _, cc := range stmtNode.Body.List </span><span class="cov8" title="1">{
+                if clause, ok := cc.(*ast.CaseClause); ok </span><span class="cov8" title="1">{
+                        for _, st := range clause.Body </span><span class="cov8" title="1">{
+                                if stmtSetsAllowImplicitForObj(st, obj, pass) </span><span class="cov8" title="1">{
+                                        return true
+                                }</span>
+                        }
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// handleRangeAllowImplicit scans a range statement's body for assignments or initializations
+// that set AllowImplicit for the given object. Mirrors ForStmt handling semantics.
+func handleRangeAllowImplicit(stmtNode *ast.RangeStmt, obj types.Object, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        if stmtNode == nil || stmtNode.Body == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">for _, st := range stmtNode.Body.List </span><span class="cov8" title="1">{
+                if stmtSetsAllowImplicitForObj(st, obj, pass) </span><span class="cov8" title="1">{
+                        return true
+                }</span>
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+
+// hasAllowImplicitForIndex checks if an index expression (e.g., arr[i] or arr[i].&lt;field&gt; via nested selectors)
+// refers to an array/slice element whose AllowImplicit field was set prior to the call position within
+// the nearest or any ancestor block. We require both the same base identifier and the same index (when resolvable).
+func hasAllowImplicitForIndex(
+        idx *ast.IndexExpr,
+        pass *analysis.Pass,
+        stack []ast.Node,
+        callPos token.Pos,
+) bool <span class="cov8" title="1">{
+        if idx == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">blocks := ancestorBlocks(stack)
+
+        return scanPriorStatements(blocks, callPos, func(stmt ast.Stmt) bool </span><span class="cov8" title="1">{
+                return setsAllowImplicitForIndex(stmt, idx, pass)
+        }</span>)
+}
+
+// sameIndex reports whether two index expressions refer to the same constant index.
+// It only returns true for simple integer literals with the same value. For other
+// shapes it returns false (unknown), keeping analysis conservative.
+func sameIndex(a, exprB ast.Expr) bool <span class="cov8" title="1">{
+        a = unwrapParens(a)
+        exprB = unwrapParens(exprB)
+
+        litA, oka := a.(*ast.BasicLit)
+
+        litB, okb := exprB.(*ast.BasicLit)
+        if !oka || !okb </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">if litA.Kind != token.INT || litB.Kind != token.INT </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">return litA.Value == litB.Value</span>
+}
+
+// sameIndexBase reports whether two index expressions share the same base identifier
+// (array/slice variable) and the same constant index.
+func sameIndexBase(idxA, idxB *ast.IndexExpr, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        baseA := rootIdent(idxA.X)
+        baseB := rootIdent(idxB.X)
+
+        if baseA == nil || baseB == nil </span><span class="cov0" title="0">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">if pass.TypesInfo.ObjectOf(baseA) != pass.TypesInfo.ObjectOf(baseB) </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">return sameIndex(idxA.Index, idxB.Index)</span>
+}
+
+// setsAllowImplicitForIndex reports true if stmt assigns to AllowImplicit for the
+// specific element referenced by target (matching both base and index).
+func setsAllowImplicitForIndex(stmt ast.Stmt, target *ast.IndexExpr, pass *analysis.Pass) bool <span class="cov8" title="1">{
+        assign, ok := stmt.(*ast.AssignStmt)
+        if !ok </span><span class="cov8" title="1">{
+                return false
+        }</span>
+
+        <span class="cov8" title="1">for _, lhs := range assign.Lhs </span><span class="cov8" title="1">{
+                sel, ok := lhs.(*ast.SelectorExpr)
+                if !ok </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                <span class="cov8" title="1">if !isAllowImplicitSelector(sel) </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+
+                // Direct element field assignment: arr[i].AllowImplicit = ...
+                <span class="cov8" title="1">if idx, ok := sel.X.(*ast.IndexExpr); ok </span><span class="cov8" title="1">{
+                        if sameIndexBase(idx, target, pass) </span><span class="cov8" title="1">{
+                                return true
+                        }</span>
+                }
+
+                // Nested field after element selection: arr[i].opts.AllowImplicit = ...
+                <span class="cov8" title="1">if innerSel, ok := sel.X.(*ast.SelectorExpr); ok </span><span class="cov8" title="1">{
+                        if idx, ok := innerSel.X.(*ast.IndexExpr); ok </span><span class="cov8" title="1">{
+                                if sameIndexBase(idx, target, pass) </span><span class="cov8" title="1">{
+                                        return true
+                                }</span>
+                        }
+                }
+        }
+
+        <span class="cov8" title="1">return false</span>
+}
+</pre>
+		
+		</div>
+	</body>
+	<script>
+	(function() {
+		var files = document.getElementById('files');
+		var visible;
+		files.addEventListener('change', onChange, false);
+		function select(part) {
+			if (visible)
+				visible.style.display = 'none';
+			visible = document.getElementById(part);
+			if (!visible)
+				return;
+			files.value = part;
+			visible.style.display = 'block';
+			location.hash = part;
+		}
+		function onChange() {
+			select(files.value);
+			window.scrollTo(0, 0);
+		}
+		if (location.hash != "") {
+			select(location.hash.substr(1));
+		}
+		if (!visible) {
+			select("file0");
+		}
+	})();
+	</script>
+</html>
